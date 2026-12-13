@@ -26,3 +26,11 @@ An interactive Streamlit web GUI to draw or upload handwritten digits (`0–9`) 
 pip install -r requirements.txt
 streamlit run app.py
 ```
+
+## Deploy on Streamlit Community Cloud
+
+1. Go to https://share.streamlit.io and sign in with your GitHub account.
+2. Click **Create app** -> **Deploy a public app from GitHub**.
+3. Select repository **`abhishek88538/mnist-cnn-ann-perceptron-gui`**, branch **`main`**, and main file path **`app.py`**.
+4. Click **Deploy**.
+
