@@ -47,7 +47,7 @@ A deep learning and computer vision web application built with **Streamlit** and
 
 2. **Install Dependencies:**
    ```bash
-   pip install -r requirements.txt
+   python -m pip install -r requirements.txt
    ```
 
 3. **Train the Models (Optional - Pre-trained `.keras` models provided):**
@@ -55,7 +55,7 @@ A deep learning and computer vision web application built with **Streamlit** and
 
 4. **Start the Web Application:**
    ```bash
-   streamlit run app.py
+   python -m streamlit run app.py
    ```
 
 5. **Open in Browser:**
