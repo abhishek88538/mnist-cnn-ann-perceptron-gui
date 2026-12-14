@@ -261,12 +261,24 @@ def preprocess_for_mnist(
     """Convert any PIL image into a (28, 28) float32 array scaled to [0, 1]."""
     image = ImageOps.exif_transpose(image)
 
-    # Composite transparent images onto a light or dark background before grayscale
+    # Composite transparent images without erasing either dark or light digits
     if image.mode in ("RGBA", "LA") or (
         image.mode == "P" and "transparency" in image.info
     ):
-        bg_color = (0, 0, 0, 255) if color_mode == "Light on dark" else (255, 255, 255, 255)
         rgba = image.convert("RGBA")
+        rgba_arr = np.asarray(rgba, dtype=np.uint8)
+        alpha = rgba_arr[:, :, 3]
+        opaque_mask = alpha > 128
+        if opaque_mask.any():
+            rgb_mean = float(rgba_arr[opaque_mask, :3].mean())
+            if color_mode == "Light on dark":
+                bg_color = (0, 0, 0, 255)
+            elif color_mode == "Dark on light":
+                bg_color = (255, 255, 255, 255)
+            else:
+                bg_color = (0, 0, 0, 255) if rgb_mean > 127.0 else (255, 255, 255, 255)
+        else:
+            bg_color = (0, 0, 0, 255)
         background = Image.new("RGBA", rgba.size, bg_color)
         image = Image.alpha_composite(background, rgba)
 
@@ -289,11 +301,11 @@ def preprocess_for_mnist(
         gray = ImageOps.invert(gray)
         raw_arr = np.asarray(gray, dtype=np.uint8)
 
-    # Remove uneven background / paper brightness using border pixels + Otsu cleanup
+    # Remove uneven background without wiping out digits that touch the image border
     border = np.concatenate(
         [raw_arr[0, :], raw_arr[-1, :], raw_arr[:, 0], raw_arr[:, -1]]
     )
-    bg_level = float(np.percentile(border, 90)) if border.size else 0.0
+    bg_level = float(np.percentile(border, 30)) if border.size else 0.0
     cleaned = np.clip(raw_arr.astype(np.float32) - bg_level, 0.0, 255.0)
     peak = float(cleaned.max())
     if peak < 15.0:
@@ -306,7 +318,7 @@ def preprocess_for_mnist(
             dtype=np.uint8,
         )
     otsu_t = _otsu_threshold(cleaned_u8)
-    noise_floor = max(35.0, otsu_t * 0.75)
+    noise_floor = max(35.0, otsu_t * 0.65)
     cleaned_u8 = np.where(cleaned_u8 >= noise_floor, cleaned_u8, 0).astype(np.uint8)
 
     if cleaned_u8.max() < 20:
