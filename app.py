@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import streamlit as st
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 # ==============================================================================
 # STEP 1: Page configuration & cached model loading
@@ -223,44 +223,112 @@ def decode_data_url(data_url: str) -> Image.Image | None:
     return Image.open(io.BytesIO(raw_bytes))
 
 
+def _otsu_threshold(arr: np.ndarray) -> float:
+    """Compute Otsu's threshold for a uint8 grayscale image using NumPy."""
+    hist, _ = np.histogram(arr.ravel(), bins=256, range=(0, 256))
+    total = arr.size
+    if total == 0:
+        return 0.0
+    sum_total = float(np.dot(np.arange(256), hist))
+    sum_bg = 0.0
+    weight_bg = 0
+    max_var = -1.0
+    best_thresh = 0.0
+
+    for t in range(256):
+        weight_bg += int(hist[t])
+        if weight_bg == 0:
+            continue
+        weight_fg = total - weight_bg
+        if weight_fg == 0:
+            break
+        sum_bg += float(t * hist[t])
+        mean_bg = sum_bg / weight_bg
+        mean_fg = (sum_total - sum_bg) / weight_fg
+        between_var = weight_bg * weight_fg * (mean_bg - mean_fg) ** 2
+        if between_var > max_var:
+            max_var = between_var
+            best_thresh = float(t)
+    return best_thresh
+
+
 def preprocess_for_mnist(
     image: Image.Image,
     *,
-    invert: bool = False,
+    color_mode: str = "Auto",
     center_digit: bool = True,
 ) -> tuple[np.ndarray, bool]:
     """Convert any PIL image into a (28, 28) float32 array scaled to [0, 1]."""
-    # Composite transparent images onto a white or black background before grayscale
+    image = ImageOps.exif_transpose(image)
+
+    # Composite transparent images onto a light or dark background before grayscale
     if image.mode in ("RGBA", "LA") or (
         image.mode == "P" and "transparency" in image.info
     ):
-        bg_color = (255, 255, 255, 255) if invert else (0, 0, 0, 255)
+        bg_color = (0, 0, 0, 255) if color_mode == "Light on dark" else (255, 255, 255, 255)
         rgba = image.convert("RGBA")
         background = Image.new("RGBA", rgba.size, bg_color)
         image = Image.alpha_composite(background, rgba)
 
     gray = image.convert("L")
-    if invert:
-        gray = ImageOps.invert(gray)
+    raw_arr = np.asarray(gray, dtype=np.uint8)
 
-    arr = np.asarray(gray, dtype=np.uint8)
-    if arr.max() < 15:
+    # Decide whether to invert so the digit is bright on a dark background
+    border = np.concatenate(
+        [raw_arr[0, :], raw_arr[-1, :], raw_arr[:, 0], raw_arr[:, -1]]
+    )
+    border_median = float(np.median(border)) if border.size else 0.0
+    if color_mode == "Dark on light":
+        should_invert = True
+    elif color_mode == "Light on dark":
+        should_invert = False
+    else:
+        should_invert = border_median > 127.0
+
+    if should_invert:
+        gray = ImageOps.invert(gray)
+        raw_arr = np.asarray(gray, dtype=np.uint8)
+
+    # Remove uneven background / paper brightness using border pixels + Otsu cleanup
+    border = np.concatenate(
+        [raw_arr[0, :], raw_arr[-1, :], raw_arr[:, 0], raw_arr[:, -1]]
+    )
+    bg_level = float(np.percentile(border, 90)) if border.size else 0.0
+    cleaned = np.clip(raw_arr.astype(np.float32) - bg_level, 0.0, 255.0)
+    peak = float(cleaned.max())
+    if peak < 15.0:
+        return np.zeros((28, 28), dtype=np.float32), True
+
+    cleaned_u8 = np.clip((cleaned / peak) * 255.0, 0.0, 255.0).astype(np.uint8)
+    if min(cleaned_u8.shape) >= 60:
+        cleaned_u8 = np.asarray(
+            Image.fromarray(cleaned_u8, mode="L").filter(ImageFilter.MedianFilter(size=3)),
+            dtype=np.uint8,
+        )
+    otsu_t = _otsu_threshold(cleaned_u8)
+    noise_floor = max(35.0, otsu_t * 0.75)
+    cleaned_u8 = np.where(cleaned_u8 >= noise_floor, cleaned_u8, 0).astype(np.uint8)
+
+    if cleaned_u8.max() < 20:
         return np.zeros((28, 28), dtype=np.float32), True
 
     if center_digit:
-        # Crop tight around the drawn/uploaded digit, resize to fit 20x20,
-        # and center inside a 28x28 black frame (matches MNIST formatting).
-        mask = arr > 20
-        coords = np.argwhere(mask)
+        coords = np.argwhere(cleaned_u8 > 20)
         if coords.size == 0:
             return np.zeros((28, 28), dtype=np.float32), True
 
         y0, x0 = coords.min(axis=0)
         y1, x1 = coords.max(axis=0) + 1
-        cropped = Image.fromarray(arr[y0:y1, x0:x1], mode="L")
+        cropped = Image.fromarray(cleaned_u8[y0:y1, x0:x1], mode="L")
 
+        # Thicken thin strokes on large uploaded images so they don't vanish at 20x20
         w, h = cropped.size
-        scale = 20.0 / max(w, h)
+        max_dim = max(w, h)
+        if max_dim >= 80:
+            filter_size = 5 if max_dim >= 220 else 3
+            cropped = cropped.filter(ImageFilter.MaxFilter(size=filter_size))
+
+        scale = 20.0 / max_dim
         new_w = max(1, int(round(w * scale)))
         new_h = max(1, int(round(h * scale)))
         resized = cropped.resize((new_w, new_h), Image.Resampling.LANCZOS)
@@ -269,13 +337,32 @@ def preprocess_for_mnist(
         paste_x = (28 - new_w) // 2
         paste_y = (28 - new_h) // 2
         canvas.paste(resized, (paste_x, paste_y))
-        final_arr = np.asarray(canvas, dtype=np.float32) / 255.0
+
+        # Shift by center of mass inside the 28x28 frame (standard MNIST centering)
+        arr_28 = np.asarray(canvas, dtype=np.float32)
+        mass = float(arr_28.sum())
+        if mass > 0:
+            ys, xs = np.indices((28, 28))
+            cy = float((ys * arr_28).sum() / mass)
+            cx = float((xs * arr_28).sum() / mass)
+            shift_y = int(round(13.5 - cy))
+            shift_x = int(round(13.5 - cx))
+            shifted = Image.new("L", (28, 28), 0)
+            shifted.paste(canvas, (shift_x, shift_y))
+            arr_28 = np.asarray(shifted, dtype=np.float32)
+
+        final_max = float(arr_28.max())
+        final_arr = (arr_28 / final_max) if final_max > 0 else arr_28
     else:
-        resized = gray.resize((28, 28), Image.Resampling.LANCZOS)
-        final_arr = np.asarray(resized, dtype=np.float32) / 255.0
+        resized = Image.fromarray(cleaned_u8, mode="L").resize(
+            (28, 28), Image.Resampling.LANCZOS
+        )
+        arr_28 = np.asarray(resized, dtype=np.float32)
+        final_max = float(arr_28.max())
+        final_arr = (arr_28 / final_max) if final_max > 0 else arr_28
 
     is_blank = bool(final_arr.max() < 0.05)
-    return final_arr, is_blank
+    return final_arr.astype(np.float32), is_blank
 
 
 # ==============================================================================
@@ -331,16 +418,19 @@ with st.sidebar:
 left_col, right_col = st.columns([1, 1.4], gap="large")
 
 raw_image: Image.Image | None = None
-invert_colors = False
+color_mode = "Light on dark"
 
 with left_col:
     with st.container(border=True):
         st.subheader("1. Input digit", anchor=False)
-        input_mode = st.segmented_control(
-            "Input source",
-            options=["Draw digit", "Upload image"],
-            default="Draw digit",
-            label_visibility="collapsed",
+        input_mode = (
+            st.segmented_control(
+                "Input source",
+                options=["Draw digit", "Upload image"],
+                default="Draw digit",
+                label_visibility="collapsed",
+            )
+            or "Draw digit"
         )
 
         if input_mode == "Draw digit":
@@ -358,18 +448,22 @@ with left_col:
                 "Upload a handwritten digit image",
                 type=["png", "jpg", "jpeg", "webp"],
             )
-            invert_colors = st.checkbox(
-                "Invert colors (check if digit is dark on a light background)",
-                value=True,
+            color_mode = (
+                st.segmented_control(
+                    "Image background",
+                    options=["Auto", "Dark on light", "Light on dark"],
+                    default="Auto",
+                )
+                or "Auto"
             )
             if uploaded is not None:
-                raw_image = Image.open(uploaded)
+                raw_image = ImageOps.exif_transpose(Image.open(uploaded))
                 st.image(raw_image, caption="Uploaded image", width=220)
 
     if raw_image is not None:
         img_28x28, is_blank = preprocess_for_mnist(
             raw_image,
-            invert=invert_colors,
+            color_mode=color_mode,
             center_digit=center_digit,
         )
     else:
