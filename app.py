@@ -1,11 +1,13 @@
+from __future__ import annotations
+
 import base64
 import io
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import streamlit as st
-import tensorflow as tf
 from PIL import Image, ImageOps
 
 # ==============================================================================
@@ -16,6 +18,20 @@ st.set_page_config(
     page_icon=":material/draw:",
     layout="wide",
 )
+
+try:
+    import tensorflow as tf
+except ModuleNotFoundError:
+    st.error(
+        f"`tensorflow` is not installed in the Python environment running Streamlit (`{sys.executable}`).\n\n"
+        "Run the app with the Python interpreter that has your dependencies installed:\n"
+        "```bash\n"
+        "python -m pip install -r requirements.txt\n"
+        "python -m streamlit run app.py\n"
+        "```",
+        icon=":material/error:",
+    )
+    st.stop()
 
 BASE_DIR = Path(__file__).parent
 MODEL_FILES = {
